@@ -1,12 +1,12 @@
 services:
   yx_webhook:
-    image: yx-webhook:20261215
+    build:
+      context: .
     container_name: yx_webhook
     restart: unless-stopped
     init: true
-    command:
-      - python3
-      - /app/main.py
+    env_file:
+      - .env
     environment:
       TZ: Asia/Shanghai
       LANG: C.UTF-8

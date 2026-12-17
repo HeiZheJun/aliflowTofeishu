@@ -1,80 +1,65 @@
-# 云效 Flow × 飞书卡片审批
+# 云效 Flow × 飞书卡片审批（无 UI 版）
 
-一个 FastAPI 服务：接收云效 Flow Webhook，使用飞书自建应用向群聊发送审批卡片；指定审批人点击“通过”或“拒绝”后，服务调用云效人工卡点 API，并在云效返回成功后更新原卡片。
+`yunxiao_Review` 是一个轻量的 FastAPI 服务：接收阿里云云效 Flow 的流水线通知，由飞书自建应用在群里发送审批卡片。授权用户点击「通过」或「拒绝」后，服务调用云效人工卡点 API，并更新原卡片。
 
-## 处理流程
+本版**没有网页后台**，通过 `.env` 或进程环境变量配置。飞书审批人可通过默认名单、云效身份映射或 Webhook 指定，但**所有云效审批都使用同一个 `YUNXIAO_TOKEN`**，不会按操作人切换令牌。需要网页配置、群成员选择、审批日志页面或为每位审批人绑定个人 PAT 时，请使用独立项目 `yunxiao_Review_UI`。
 
-1. 云效向 `POST /webhooks/yunxiao` 发送任务通知。
-2. 服务解析 `pipelineId`、`pipelineRunId`、`jobId` 和审批人。
-3. 飞书应用向指定群聊发送交互卡片并 `@` 审批人。
-4. 审批人点击按钮，飞书向 `POST /callbacks/feishu/card` 发送 `card.action.trigger` 回调。
-5. 服务先校验回调和操作人权限，再在后台调用：
-   - 通过：`PassPipelineValidate`
-   - 拒绝：`RefusePipelineValidate`
-6. 云效确认成功后，卡片变为绿色“审批通过”或红色“审批拒绝”，按钮消失。
-7. 云效调用失败时，卡片显示“审批失败”和错误摘要，并保留按钮以便重试。
+## 快速开始
 
-审批记录保存在 SQLite 中。相同 `organizationId + pipelineId + pipelineRunId + jobId` 的重复 Webhook 不会重复发卡；并发点击也只会有一个请求获得处理权。
+先在项目目录从模板创建 `.env`，再填写飞书和云效的真实参数：
 
-## 一、飞书应用配置
-
-### 1. 开通能力和权限
-
-在飞书开放平台为自建应用启用机器人，并确保应用已发布且机器人已加入目标群。开通以下消息相关权限（后台名称可能随版本略有变化）：
-
-- 以应用身份发送消息；
-- 获取与更新群组中的消息；
-- 更新应用发送的消息卡片。
-
-本服务必须使用**应用机器人**发送卡片，不能继续用群 Webhook 机器人发送，因为更新卡片时调用身份必须与发送身份一致。
-
-### 2. 配置卡片回调
-
-在“事件与回调”中添加回调：
-
-- 回调地址：`https://你的域名/callbacks/feishu/card`
-- 回调类型：`卡片回传交互（card.action.trigger）`
-- 将后台的 `Verification Token` 配置到 `FEISHU_VERIFICATION_TOKEN`
-
-当前版本支持**明文回调 + Verification Token**。请不要在飞书后台配置 `Encrypt Key`；服务应部署在 HTTPS 反向代理之后。
-
-### 3. 获取群 chat_id 和用户 open_id
-
-- `FEISHU_CHAT_ID`：目标群的 `oc_...`。
-- `FEISHU_APPROVER_OPEN_IDS`：默认审批人的 `ou_...`，多个用英文逗号分隔。
-- 如果不同云效审批人对应不同飞书用户，用 `APPROVER_MAPPING_JSON` 建立映射，例如：
-
-```env
-APPROVER_MAPPING_JSON={"云效账号或姓名":"ou_xxx","aliyunPk":"ou_yyy"}
+```bash
+test -f .env || cp .env.example .env
 ```
 
-映射同时用于卡片 `@` 和点击权限控制。默认不允许未被指定的群成员审批。
+### Docker Compose
 
-## 二、云效配置
+仓库中的 Compose 使用 `build: .` 构建镜像，通过 `env_file: .env` 注入运行时环境变量，对外映射 `8080` 端口。镜像已包含源码，且 `.dockerignore` 排除了 `.env`，不会把真实凭据打进镜像。
 
-### 1. 创建个人访问令牌
+当前 Compose 仍有 `./:/app` 的整目录挂载，会用宿主机源码盖住镜像内源码，也会让容器看到宿主机的 `.env`。**如果部署时想运行镜像内的代码，保留 `env_file`，把 `./:/app` 改成仅挂载 `./data:/app/data`**，并保留其他需要的挂载。这样容器无需读取 `.env` 文件本身。若部署机直接使用已发布的镜像，再将 Compose 的 `build` 换成 `image`，部署机就不需要源码。
 
-创建云效 Personal Access Token，至少授予流水线运行任务读写权限，写入 `YUNXIAO_TOKEN`。中心版填写 `YUNXIAO_ORGANIZATION_ID`，Region 版留空并将 `YUNXIAO_BASE_URL` 改成对应地域接入点。
+默认 SQLite 路径是 `/app/data/approvals.db`。在普通 Linux Docker 环境里，容器以 UID `10001` 运行；首次部署如果还没有 `./data`，可先创建可写目录。已有数据不要覆盖，先检查目录和数据库文件权限。
 
-### 2. 配置 Webhook
-
-Webhook 地址建议使用：
-
-```text
-https://你的域名/webhooks/yunxiao?token=<YUNXIAO_WEBHOOK_TOKEN>
+```bash
+if [ ! -d ./data ]; then sudo install -d -m 0700 -o 10001 ./data; fi
+docker compose up -d --build
+docker compose logs -f yx_webhook
 ```
 
-如果调用方支持自定义 Header，更推荐：
+如果与 UI 版部署在同一台机器，请确认两边使用不同的 `container_name`，避免都叫 `yx_webhook`；两边也不要共用 SQLite 文件或数据目录。
 
-```text
-X-Webhook-Token: <YUNXIAO_WEBHOOK_TOKEN>
+### 本地运行
+
+在本工作区使用顶层共享 Python 环境 `$HOME/data/.venv`，不在项目里另建虚拟环境。确认 `requirements.txt` 所列依赖可用、填好 `.env` 后执行：
+
+```bash
+"$HOME/data/.venv/bin/python" main.py
 ```
 
-不要把飞书群机器人的 Webhook 地址填在云效里；应改为本服务地址。
+### `.env` 如何生效
 
-云效标准任务通知示例通常只有 `pipelineId`、任务名和构建号，没有审批 API 必需的 `pipelineRunId` 与 `jobId`。本服务会查询最近的运行实例，并且**只在能够唯一定位同名且状态为 `WAITING` 的人工卡点时**自动补全，避免批错流水线。
+- **程序直接运行时**：Python 启动时调用 `load_dotenv()` 查找并读取 `.env`，再通过 `os.getenv()` 获取配置。若同名变量已在进程环境里设置，默认不覆盖。
+- **使用 Compose 的 `env_file: .env` 时**：Compose 在创建容器时把 `.env` 中的值注入容器环境。Compose 自动读取项目目录 `.env` 用于 `${变量}` 替换，并不等同于注入容器；注入依赖服务里的 `env_file` 或 `environment`。
+- **修改 `.env` 后**：使用当前 Compose 的 `env_file` 时，执行 `docker compose up -d --force-recreate` 重新创建容器，不用重建镜像。只执行 `docker compose restart` 不会刷新已注入的环境变量。若是旧部署，**没有** `env_file`、只依靠挂载后的 `.env` 由 Python 直接读取，重启进程即可。
 
-更稳妥的方式是在 Webhook 的 `globalParams` 中传入以下字段（如果你的流水线模板能提供这些运行变量）：
+## 飞书应用与审批人配置
+
+1. 创建并发布飞书**自建应用机器人**，授予以应用身份发送消息和更新卡片所需的权限，并将机器人加入目标群。不要用飞书群 Webhook 机器人代替自建应用，因为更新卡片必须使用与发送时一致的应用身份。
+2. 在 `.env` 填写 `FEISHU_APP_ID`、`FEISHU_APP_SECRET` 和 `FEISHU_CHAT_ID`（`oc_…`）。在飞书「事件与回调」添加 `卡片回传交互（card.action.trigger）`，回调地址填 `https://你的域名/callbacks/feishu/card`，将 Verification Token 填入 `FEISHU_VERIFICATION_TOKEN`。本版使用明文回调和 Verification Token，不配置 `Encrypt Key`，对外部署请使用 HTTPS。
+3. 按需要指定审批人：
+   - **默认名单**：在 `FEISHU_APPROVER_OPEN_IDS` 填飞书用户的 `ou_…`，多个用英文逗号隔开。
+   - **身份映射**：用 `APPROVER_MAPPING_JSON` 把云效账号、姓名或 `aliyunPk` 映射为飞书 Open ID。例如 `APPROVER_MAPPING_JSON='{"example":"ou_example"}'`。它只用于定位飞书审批人，不会绑定个人令牌。
+   - **随通知指定**：Webhook 可传 `feishuApproverOpenIds`，也可用 `approvers` 或 `validators` 传可映射的云效身份。当没有从通知或映射获得审批人时，才使用默认名单。
+
+保持 `ALLOW_ANY_APPROVER=false`。没有可用审批人时，默认拒绝发卡；卡片上的随机审批 ID 不替代服务端的操作人权限校验。
+
+## 云效配置与 Webhook
+
+1. 创建具备目标组织及流水线读写和审批所需权限的云效个人访问令牌（PAT），填入 `YUNXIAO_TOKEN`。中心版默认使用 `https://openapi-rdc.aliyuncs.com` 并填写 `YUNXIAO_ORGANIZATION_ID`；Region 版使用对应地域的 `YUNXIAO_BASE_URL`，组织 ID 通常留空。
+2. 为 `YUNXIAO_WEBHOOK_TOKEN` 设置独立的强随机密钥。将云效任务通知指向 `https://你的域名/webhooks/yunxiao`，优先用 `X-Webhook-Token` 请求头传该密钥，**不是**传 `YUNXIAO_TOKEN`。若调用方只能传 URL，也支持 `?token=<Webhook 密钥>`；带密钥的 URL 可能进入代理或应用访问日志，应避免记录或公开完整 URL。
+3. 建议在通知中明确传 `pipelineRunId` 和 `jobId`。如果缺失，且 `YUNXIAO_RESOLVE_MISSING_IDS=true`，服务查询最近的运行实例，只在能唯一定位匹配的 `WAITING` 人工卡点时补齐。
+
+流水线通知示例：
 
 ```json
 {
@@ -84,78 +69,41 @@ X-Webhook-Token: <YUNXIAO_WEBHOOK_TOKEN>
     "stageName": "部署",
     "taskName": "生产审批",
     "buildNumber": "19",
-    "pipelineUrl": "https://...",
     "message": "等待人工审批"
   },
   "globalParams": [
     {"key": "pipelineRunId", "value": "991"},
     {"key": "jobId", "value": "21212"},
-    {"key": "feishuApproverOpenIds", "value": "ou_xxx,ou_yyy"}
+    {"key": "feishuApproverOpenIds", "value": "ou_example"}
   ]
 }
 ```
 
-审批人也可以通过 `approvers` / `validators` 字段传云效身份，再由 `APPROVER_MAPPING_JSON` 转成飞书 open_id。
-
-## 三、运行
+## 验证服务和配置
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-cp .env.example .env
-# 编辑 .env 后直接启动；程序会自动加载该文件
-python main.py
+curl -fsS http://127.0.0.1:8080/health
 ```
 
-健康检查：
+健康检查成功只代表进程在运行。要检查**当前进程是否已读取 Webhook 密钥**，可发送一次带错误验证值的请求；它不会触发审批：
 
 ```bash
-curl http://127.0.0.1:8080/health
+curl -sS -o /dev/null -w 'HTTP %{http_code}\n' \
+  -X POST http://127.0.0.1:8080/webhooks/yunxiao \
+  -H 'X-Webhook-Token: invalid-check-only'
 ```
 
-测试 Webhook：
-
-```bash
-curl -X POST 'http://127.0.0.1:8080/webhooks/yunxiao' \
-  -H 'Content-Type: application/json' \
-  -H 'X-Webhook-Token: replace-with-a-long-random-secret' \
-  --data-binary @sample.json
-```
-
-### Docker
-
-```bash
-docker compose up -d --build
-```
-
-代码或依赖更新后重新构建：
-
-```bash
-docker compose up -d --build --force-recreate
-```
-
-查看运行日志：
-
-```bash
-docker logs -f yx_webhook
-```
-
-生产环境应使用 HTTPS，并持久化 `/app/data`。如果运行多个实例，SQLite 共享方式不合适，应将审批存储和后台任务迁移到 Redis/PostgreSQL + 任务队列。
-
-## 接口
+返回 `401` 表示服务已配置密钥并拒绝该请求；返回 `503` 表示当前未配置 `YUNXIAO_WEBHOOK_TOKEN`。此检查不能验证真实飞书凭据或云效 PAT 是否有效，实际联调请使用测试流水线。
 
 | 方法 | 路径 | 用途 |
 |---|---|---|
-| `GET` | `/health` | 健康检查 |
-| `POST` | `/webhooks/yunxiao` | 接收云效 Webhook 并发卡 |
-| `POST` | `/callbacks/feishu/card` | 接收飞书 URL 校验和卡片操作回调 |
-| `POST` | `/webhook` | 兼容原程序的旧路径 |
+| `GET` | `/health` | 检查进程是否运行 |
+| `POST` | `/webhooks/yunxiao` | 接收云效任务通知并发送审批卡片 |
+| `POST` | `/callbacks/feishu/card` | 接收飞书 URL 校验与卡片操作回调 |
+| `POST` | `/webhook` | 兼容旧版的云效 Webhook 路径 |
 
-## 安全说明
+## 审批记录与部署注意事项
 
-- 云效入口必须配置强随机 `YUNXIAO_WEBHOOK_TOKEN`。
-- 飞书回调会校验 `Verification Token`、`app_id` 和回调时间戳（若飞书发送该 Header）。
-- 卡片中的随机 `approval_id` 只负责定位记录；服务端仍会校验点击者的飞书 `open_id`。
-- 云效 token、飞书 App Secret 和 `.env` 不应提交到代码仓库。
-- 默认 `ALLOW_ANY_APPROVER=false`；不要为了省配置在生产环境随意开启。
+- 审批记录默认写入 `data/approvals.db`。同一个组织、流水线、运行实例和任务的通知在已成功发卡后不会再次发送；并发点击由 SQLite 协调处理权。云效返回成功后更新卡片，失败则显示错误并允许重试。
+- 部署时持久化数据目录，通过 HTTPS 反向代理接收回调，并避免在日志里记录密钥。当前以单实例运行；需要多实例时，应先改造共享审批存储和后台任务机制。
+- `.env`、真实飞书和云效凭据以及数据库不要提交到仓库。可以提交 `.env.example`，但只能保留占位值。两个版本迁移数据时使用独立的 SQLite 备份，不直接共用数据库。
